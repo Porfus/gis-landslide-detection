@@ -54,6 +54,10 @@ function renderLayers() {
     }
 
     if (state.visible.lines && state.data.lines) {
+        // Buffer invisibile per allargare l'area di click dei Sentieri senza modificarne
+        // l'aspetto: una polyline con opacità 0 e weight alto sovrapposta a quella visibile.
+        const sentieroHitLines = [];
+
         state.layers.lines = L.geoJSON(state.data.lines, {
             style: (f) => {
                 const type = f.properties?.type || f.properties?.Type;
@@ -72,7 +76,12 @@ function renderLayers() {
                 const type = p.type || p.Type;
 
                 if (type === 'Sentiero') {
-                    layer.bindPopup((lyr) => {
+                    layer.bindPopup(() => {
+                        // In edit mode niente analisi rischio (asincrona e inutile mentre si trascinano i nodi):
+                        // popup normale, che comunque abilita l'editing on-demand via popupopen.
+                        if (state.isEditMode) {
+                            return makePopup('line', { ...p, id: fid });
+                        }
                         const popupId = `popup-sentiero-${fid}`;
                         setTimeout(() => fetchSentieroDanger(layer, fid, popupId), 10);
                         return `<div id="${popupId}" data-name="${p.name || ''}" style="width:250px; font-family:'DM Mono', monospace; font-size:11px; color:#cbd5e1;">
@@ -89,8 +98,27 @@ function renderLayers() {
                     highlightFeature(fid, 'line');
                 });
                 layer.on('pm:edit', () => onLineEdited(layer, fid));
+
+                if (type === 'Sentiero' && typeof layer.getLatLngs === 'function') {
+                    const hit = L.polyline(layer.getLatLngs(), {
+                        weight: 14,
+                        opacity: 0,
+                        color: '#000',
+                        interactive: true,
+                        bubblingMouseEvents: false
+                    });
+                    hit.on('click', (e) => {
+                        L.DomEvent.stopPropagation(e);
+                        if (state.mode === 'route') { onMapClick(e); return; }
+                        highlightFeature(fid, 'line');
+                        layer.openPopup(e.latlng);
+                    });
+                    sentieroHitLines.push(hit);
+                }
             }
         }).addTo(m);
+
+        sentieroHitLines.forEach(h => state.layers.lines.addLayer(h));
     }
 
     if (state.visible.polygons && state.data.polygons) {
@@ -141,10 +169,24 @@ async function onLineEdited(layer, id) {
     } catch (err) { showToast('Errore: ' + err.message, 'error'); }
 }
 
+function closeRing(ring) {
+    const [flng, flat] = ring[0];
+    const [llng, llat] = ring[ring.length - 1];
+    return (flng === llng && flat === llat) ? ring : [...ring, ring[0]];
+}
+
 async function onPolygonEdited(layer, id) {
     if (!id || id === 'undefined') return;
-    const coords = layer.getLatLngs()[0].map(ll => [ll.lng, ll.lat]);
-    coords.push(coords[0]);
+    // Le zone di rischio importate da IFFI/openGIS sono spesso MultiPolygon:
+    // getLatLngs()[0] in quel caso non è un anello di LatLng ma un livello di nesting in più,
+    // quindi va estratto l'anello esterno di ogni parte tramite toGeoJSON().
+    const geo = layer.toGeoJSON().geometry;
+    const rings = geo.type === 'MultiPolygon' ? geo.coordinates.map(poly => poly[0]) : [geo.coordinates[0]];
+    if (rings.length > 1) {
+        showToast('La zona ha più parti separate: verrà salvata solo quella più estesa.', 'info');
+    }
+    const largestRing = rings.reduce((a, b) => a.length >= b.length ? a : b);
+    const coords = closeRing(largestRing);
     const f = findFeature(id, 'polygon');
     if (!f) return;
     try {
@@ -490,7 +532,7 @@ function toggleNearest() {
     clearMode();
     state.mode = 'nearest';
     document.getElementById('btn-nearest').classList.add('active');
-    const sel = document.getElementById('nearest-type');
+    const sel = document.getElementById('filter-type');
     const t = sel ? sel.value : '';
     const label = t === 'Baita' ? 'baite' : t === 'PuntoRistoro' ? 'punti ristoro' : 'POI';
     showToast(`Clicca sulla mappa per trovare i 5 ${label} più vicini`, 'success');
@@ -613,7 +655,7 @@ async function onMapClick(e) {
     if (state.map.pm.globalDrawModeEnabled()) return;
     if (state.mode === 'nearest') {
         try {
-            const sel = document.getElementById('nearest-type');
+            const sel = document.getElementById('filter-type');
             const typeFilter = sel ? sel.value : '';
             let url = `/api/GisData/nearest?lat=${e.latlng.lat}&lng=${e.latlng.lng}&limit=5`;
             if (typeFilter) url += `&type=${encodeURIComponent(typeFilter)}`;
